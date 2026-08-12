@@ -1,0 +1,20 @@
+name: patch-series
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone and apply the locked patch series
+        shell: pwsh
+        run: ./scripts/Get-PatchedCrispASR.ps1 -SkipSubmodules
+      - name: Check the final source diff
+        shell: pwsh
+        run: git -C ./upstream/CrispASR diff --check

@@ -1,0 +1,36 @@
+# Local upstream checkout and build products
+upstream/
+build/
+build-*/
+out/
+artifacts/
+
+# Models, generated voices, and audio
+models/
+voices/
+*.gguf
+*.onnx
+*.wav
+*.pcm
+*.mp3
+*.flac
+
+# Benchmark output and local state
+benchmark-results/
+*.log
+*.pid
+*.tmp
+
+# IDE and Python caches
+.vs/
+.vscode/
+__pycache__/
+*.pyc
+
+# Secrets and machine-local configuration
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12

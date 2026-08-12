@@ -1,0 +1,391 @@
+diff --git a/examples/cli/crispasr_backend_cosyvoice3.cpp b/examples/cli/crispasr_backend_cosyvoice3.cpp
+index 033420a9..6c05ae8d 100644
+--- a/examples/cli/crispasr_backend_cosyvoice3.cpp
++++ b/examples/cli/crispasr_backend_cosyvoice3.cpp
+@@ -70,7 +70,7 @@ public:
+         // own language and CV3 drops the reference transcript to avoid the
+         // cross-lingual accent (SubtitleEdit surfaces this as a language menu).
+         return CAP_TTS | CAP_VOICE_CLONING | CAP_AUTO_DOWNLOAD | CAP_TEMPERATURE | CAP_FLASH_ATTN |
+-               CAP_SRC_TGT_LANGUAGE;
++               CAP_SRC_TGT_LANGUAGE | CAP_STREAMING;
+     }
+ 
+     int tts_sample_rate() const override { return 24000; }
+@@ -235,6 +235,40 @@ public:
+         return out;
+     }
+ 
++    void synthesize_streaming(const std::string& text, const whisper_params& params,
++                              crispasr_pcm_stream_callback cb) override {
++        if (!ctx_ || text.empty()) {
++            cb(nullptr, 0, true);
++            return;
++        }
++        cosyvoice3_tts_set_temperature(ctx_, params.temperature > 0.0f ? params.temperature : 0.8f);
++        cosyvoice3_tts_set_seed(ctx_, (uint64_t)params.seed);
++        std::string tgt_lang = !params.target_lang.empty()
++                                   ? params.target_lang
++                                   : (params.language != "auto" ? params.language : std::string());
++        cosyvoice3_tts_set_target_language(ctx_, tgt_lang.c_str());
++
++        auto trampoline = [](const float* pcm, int n_samples, int is_final, void* user_data) {
++            auto* fn = static_cast<crispasr_pcm_stream_callback*>(user_data);
++            (*fn)(pcm, n_samples, is_final != 0);
++        };
++
++        int rc = -1;
++        if (ends_with_ci(params.tts_voice, ".wav")) {
++            if (params.tts_ref_text.empty()) {
++                fprintf(stderr, "crispasr[cosyvoice3-tts]: --voice is a WAV but --ref-text was not set.\n");
++            } else if (ensure_cloning_models()) {
++                rc = cosyvoice3_tts_synth_from_wav_streaming(ctx_, text.c_str(), params.tts_voice.c_str(),
++                                                              params.tts_ref_text.c_str(), trampoline, &cb);
++            }
++        } else {
++            const char* voice = params.tts_voice.empty() ? nullptr : params.tts_voice.c_str();
++            rc = cosyvoice3_tts_synth_streaming(ctx_, text.c_str(), voice, trampoline, &cb);
++        }
++        if (rc != 0)
++            cb(nullptr, 0, true);
++    }
++
+     bool reload_private_voice_bundle(const std::string& path, std::string* error) override {
+         if (!ctx_) {
+             if (error)
+diff --git a/src/cosyvoice3_tts.cpp b/src/cosyvoice3_tts.cpp
+index 0ce1faae..7769245e 100644
+--- a/src/cosyvoice3_tts.cpp
++++ b/src/cosyvoice3_tts.cpp
+@@ -6030,6 +6030,244 @@ float* cv3_synth_with_voice(cosyvoice3_tts_context* ctx, const char* text, const
+     return audio;
+ }
+ 
++// CosyVoice3's official streaming path emits the first chunk after one
++// token-hop plus the Flow pre-lookahead, then increases the hop length to
++// trade a little latency for throughput. Flow and HiFT are deliberately
++// replayed over the generated prefix: both are causal, so the newly stable
++// suffix can be appended without waiting for the AR decoder to finish the
++// sentence. This mirrors CosyVoice3Model::tts(stream=True), including its
++// prompt-token alignment and three-token Flow lookahead.
++int cv3_synth_with_voice_streaming(cosyvoice3_tts_context* ctx, const char* text, const cv3_voice* voice,
++                                   cosyvoice3_tts_pcm_stream_cb cb, void* user_data) {
++    if (!ctx || !text || !voice || !cb)
++        return -1;
++    if (!ctx->flow.loaded || !ctx->hift.loaded || ctx->vocab.id_to_token.empty()) {
++        fprintf(stderr, "cosyvoice3_tts: streaming synth requires loaded LLM + flow + hift + vocabulary\n");
++        return -1;
++    }
++
++    // Keep the exact prompt/mel alignment used by the buffered path. The LLM
++    // consumes the full same-language reference-token prompt; Flow only sees
++    // the mel-aligned prefix below.
++    const int mel_ratio = (int)ctx->flow.hp.token_mel_ratio;
++    int prompt_token_len = (int)voice->prompt_speech_tokens.size();
++    if (voice->t_ref_mel > 0 && mel_ratio > 0)
++        prompt_token_len = std::min(prompt_token_len, voice->t_ref_mel / mel_ratio);
++    if (prompt_token_len < 0)
++        prompt_token_len = 0;
++    const std::vector<int32_t> prompt_tokens(voice->prompt_speech_tokens.begin(),
++                                             voice->prompt_speech_tokens.begin() + prompt_token_len);
++    const int T_ref_mel = prompt_token_len * mel_ratio;
++
++    std::string prompt_for_lm = voice->prompt_text;
++    const std::string cv3_tgt = cv3_lang_norm(ctx->target_language);
++    const std::string cv3_vlang = cv3_voice_language(voice->name, voice->prompt_text);
++    const bool cross_lingual = !cv3_tgt.empty() && !cv3_vlang.empty() && cv3_tgt != cv3_vlang;
++    if (cross_lingual) {
++        const std::string delim = "<|endofprompt|>";
++        const size_t eop = prompt_for_lm.find(delim);
++        prompt_for_lm = eop == std::string::npos ? std::string() : prompt_for_lm.substr(0, eop + delim.size());
++    }
++
++    std::vector<int32_t> text_ids;
++    {
++        std::vector<int32_t> prompt_ids = cv3_tokenise_prompt(ctx->vocab, prompt_for_lm);
++        std::vector<int32_t> user_ids = cv3_tokenise_prompt(ctx->vocab, std::string(text));
++        text_ids.reserve(prompt_ids.size() + user_ids.size());
++        text_ids.insert(text_ids.end(), prompt_ids.begin(), prompt_ids.end());
++        text_ids.insert(text_ids.end(), user_ids.begin(), user_ids.end());
++    }
++    if (text_ids.empty())
++        return -1;
++
++    const std::vector<int32_t> lm_prompt_tokens = cross_lingual ? std::vector<int32_t>() : voice->prompt_speech_tokens;
++    std::vector<float> lm_embeds;
++    int n_lm = 0;
++    if (!cv3_build_lm_input_embeds(ctx, text_ids, lm_prompt_tokens, lm_embeds, n_lm))
++        return -1;
++
++    const std::vector<float> spks_proj = cv3_run_spk_proj(ctx, voice->spk_emb);
++    if (spks_proj.empty())
++        return -1;
++
++    int flow_steps = std::min((int)ctx->flow.hp.cfm_n_steps, 6);
++    if (const char* env_steps = crispasr_env::get("CRISPASR_COSYVOICE3_FLOW_STEPS")) {
++        char* end = nullptr;
++        const long parsed = std::strtol(env_steps, &end, 10);
++        if (end != env_steps && *end == '\0' && parsed >= 1 && parsed <= 100)
++            flow_steps = (int)parsed;
++    }
++
++    const int mel = (int)ctx->flow.hp.mel_dim;
++    const int lookahead = std::max(0, (int)ctx->flow.hp.pre_lookahead_len);
++    // Keep the model's native frame-rate alignment for the reference prompt,
++    // while allowing deployments to trade later chunk cadence for throughput.
++    // The default exactly matches upstream: 25 -> 50 -> 100 token hops.
++    const int native_token_hop = std::max(1, (int)ctx->flow.hp.input_frame_rate);
++    int token_hop = native_token_hop;
++    int token_hop_max = std::max(token_hop, token_hop * 4);
++    int token_hop_growth = 2;
++    int second_token_hop = 0;
++    auto parse_stream_positive_int = [](const char* value, int min_value, int max_value, int* out) {
++        if (!value || !out)
++            return false;
++        char* end = nullptr;
++        const long parsed = std::strtol(value, &end, 10);
++        if (end == value || *end != '\0' || parsed < min_value || parsed > max_value)
++            return false;
++        *out = (int)parsed;
++        return true;
++    };
++    bool stream_schedule_overridden = false;
++    if (parse_stream_positive_int(crispasr_env::get("CRISPASR_COSYVOICE3_STREAM_HOP_TOKENS"), 1, 4096, &token_hop))
++        stream_schedule_overridden = true;
++    if (parse_stream_positive_int(crispasr_env::get("CRISPASR_COSYVOICE3_STREAM_MAX_HOP_TOKENS"), token_hop, 4096,
++                                  &token_hop_max))
++        stream_schedule_overridden = true;
++    if (parse_stream_positive_int(crispasr_env::get("CRISPASR_COSYVOICE3_STREAM_HOP_GROWTH"), 2, 8,
++                                  &token_hop_growth))
++        stream_schedule_overridden = true;
++    if (parse_stream_positive_int(crispasr_env::get("CRISPASR_COSYVOICE3_STREAM_SECOND_HOP_TOKENS"), 1,
++                                  token_hop_max, &second_token_hop))
++        stream_schedule_overridden = true;
++    if (stream_schedule_overridden) {
++        fprintf(stderr, "cosyvoice3_tts: stream schedule hop=%d second_hop=%d max_hop=%d growth=%d (native=%d)\n",
++                token_hop, second_token_hop, token_hop_max, token_hop_growth, native_token_hop);
++    }
++    const int prompt_pad =
++        (native_token_hop - (prompt_token_len % native_token_hop)) % native_token_hop;
++    std::vector<int32_t> generated;
++    std::vector<float> emitted_mel;
++    int emitted_tokens = 0;
++    int emitted_samples = 0;
++    int emitted_chunks = 0;
++
++    // Render the stable generated-token prefix. `n_to_emit` deliberately
++    // excludes the available lookahead tokens: their influence enters through
++    // pre-lookahead, but their PCM is held for the next callback.
++    auto render_stable_prefix = [&](int n_to_emit, bool is_final) -> bool {
++        if (n_to_emit <= 0) {
++            if (is_final)
++                cb(nullptr, 0, 1, user_data);
++            return true;
++        }
++        const int n_after = emitted_tokens + n_to_emit;
++        const int n_source = is_final ? (int)generated.size() : n_after + lookahead;
++        if (n_source < n_after || n_source > (int)generated.size())
++            return false;
++
++        std::vector<int32_t> full_tokens;
++        full_tokens.reserve(prompt_tokens.size() + (size_t)n_source);
++        full_tokens.insert(full_tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
++        full_tokens.insert(full_tokens.end(), generated.begin(), generated.begin() + n_source);
++        std::vector<float> mu = cv3_run_pre_la_and_interleave(ctx, full_tokens);
++
++        const int T_mel_total = (prompt_token_len + n_after) * mel_ratio;
++        const size_t full_mu_floats = (size_t)T_mel_total * (size_t)mel;
++        if (mu.size() < full_mu_floats || T_ref_mel > T_mel_total)
++            return false;
++
++        std::vector<float> cond(full_mu_floats, 0.0f);
++        if (T_ref_mel > 0)
++            std::memcpy(cond.data(), voice->ref_mel.data(), (size_t)T_ref_mel * (size_t)mel * sizeof(float));
++        std::vector<float> x_init = cv3_seeded_gaussian(full_mu_floats, /*seed*/ 0);
++        float* mel_full = cosyvoice3_tts_solve_flow_euler(ctx, mu.data(), T_mel_total, spks_proj.data(), cond.data(),
++                                                          x_init.data(), flow_steps, ctx->flow.hp.cfm_inference_cfg_rate);
++        if (!mel_full)
++            return false;
++
++        const int T_mel_out = n_after * mel_ratio;
++        const int old_frames = emitted_tokens * mel_ratio;
++        if (old_frames > T_mel_out) {
++            free(mel_full);
++            return false;
++        }
++        emitted_mel.insert(emitted_mel.end(), mel_full + (size_t)(T_ref_mel + old_frames) * (size_t)mel,
++                           mel_full + (size_t)(T_ref_mel + T_mel_out) * (size_t)mel);
++        free(mel_full);
++
++        const int accumulated_frames = (int)(emitted_mel.size() / (size_t)mel);
++        std::vector<float> noise = cv3_seeded_uniform_noise((size_t)accumulated_frames * 480 * 9, /*seed*/ 0);
++        float* audio = cosyvoice3_tts_run_hift_inference(ctx, emitted_mel.data(), accumulated_frames, noise.data());
++        if (!audio)
++            return false;
++        const int total_samples = accumulated_frames * 480;
++        if (total_samples < emitted_samples) {
++            free(audio);
++            return false;
++        }
++        const int n_new_samples = total_samples - emitted_samples;
++        cb(n_new_samples > 0 ? audio + emitted_samples : nullptr, n_new_samples, is_final ? 1 : 0, user_data);
++        free(audio);
++        emitted_tokens = n_after;
++        emitted_samples = total_samples;
++        return true;
++    };
++
++    int max_steps = ctx->params.max_tokens > 0 ? ctx->params.max_tokens : (int)text_ids.size() * 20;
++    max_steps = std::max(16, max_steps);
++    if (!cv3_kv_init(ctx, n_lm + max_steps))
++        return -1;
++    cosyvoice3_tts_reset_kv(ctx);
++    float* logits = cosyvoice3_tts_prefill_with_embeds(ctx, lm_embeds.data(), n_lm, /*n_past*/ 0);
++    if (!logits)
++        return -1;
++
++    const int speech_codebook = (int)ctx->hp.speech_codebook;
++    const int speech_vocab = (int)ctx->hp.speech_vocab;
++    const bool greedy = !(ctx->params.temperature > 0.0f) || cv3_env_true("CRISPASR_COSYVOICE3_GREEDY");
++    int n_past = n_lm;
++    bool render_failed = false;
++    for (int step = 0; step < max_steps; step++) {
++        int32_t pick = -1;
++        if (greedy) {
++            float best = logits[0];
++            for (int i = 1; i < speech_vocab; i++) {
++                if (logits[i] > best) {
++                    best = logits[i];
++                    pick = i;
++                }
++            }
++            if (pick < 0)
++                pick = 0;
++        } else {
++            pick = cosyvoice3_tts_sample_ras(ctx, logits, generated.empty() ? nullptr : generated.data(),
++                                              (int)generated.size());
++        }
++        free(logits);
++        logits = nullptr;
++        if (pick < 0 || pick >= speech_codebook)
++            break;
++        generated.push_back(pick);
++        if (n_past + 1 > ctx->kv_max_ctx)
++            break;
++        logits = cosyvoice3_tts_step_speech(ctx, pick, n_past++);
++        if (!logits)
++            break;
++
++        const int n_to_emit = token_hop + (emitted_tokens == 0 ? prompt_pad : 0);
++        if ((int)generated.size() - emitted_tokens >= n_to_emit + lookahead) {
++            if (!render_stable_prefix(n_to_emit, /*is_final*/ false)) {
++                render_failed = true;
++                break;
++            }
++            emitted_chunks++;
++            if (emitted_chunks == 1 && second_token_hop > 0)
++                token_hop = second_token_hop;
++            else
++                token_hop = std::min(token_hop_max, token_hop * token_hop_growth);
++        }
++    }
++    free(logits);
++    if (render_failed || generated.empty())
++        return -1;
++
++    const int n_remaining = (int)generated.size() - emitted_tokens;
++    if (!render_stable_prefix(n_remaining, /*is_final*/ true))
++        return -1;
++    return 0;
++}
++
+ } // namespace
+ 
+ extern "C" float* cosyvoice3_tts_synth(struct cosyvoice3_tts_context* ctx, const char* text, const char* voice_name,
+@@ -6035,8 +6273,27 @@ extern "C" float* cosyvoice3_tts_synth(struct cosyvoice3_tts_context* ctx, const
+     return cv3_synth_with_voice(ctx, text, voice, out_n_samples);
+ }
+ 
++extern "C" int cosyvoice3_tts_synth_streaming(struct cosyvoice3_tts_context* ctx, const char* text,
++                                                const char* voice_name, cosyvoice3_tts_pcm_stream_cb cb,
++                                                void* user_data) {
++    if (!ctx || !text || !cb)
++        return -1;
++    if (!ctx->flow.loaded || !ctx->hift.loaded || !ctx->voices.loaded || ctx->voices.voices.empty())
++        return -1;
++    std::string vname = voice_name ? voice_name : std::string();
++    if (vname.empty() || vname == "default" || vname == "auto")
++        vname = ctx->voices.voices.front().name;
++    const cv3_voice* voice = cv3_find_voice(ctx->voices, vname);
++    if (!voice) {
++        fprintf(stderr, "cosyvoice3_tts: streaming synth: voice '%s' not found (have %zu)\n", vname.c_str(),
++                ctx->voices.voices.size());
++        return -1;
++    }
++    return cv3_synth_with_voice_streaming(ctx, text, voice, cb, user_data);
++}
++
+ extern "C" float* cosyvoice3_tts_synth_from_wav(struct cosyvoice3_tts_context* ctx, const char* text,
+-                                                const char* wav_path, const char* ref_text, int* out_n_samples) {
++                                                 const char* wav_path, const char* ref_text, int* out_n_samples) {
+     if (!ctx || !text || !wav_path || !out_n_samples)
+         return nullptr;
+     *out_n_samples = 0;
+@@ -6065,6 +6322,22 @@ extern "C" float* cosyvoice3_tts_synth_from_wav(struct cosyvoice3_tts_context* c
+     return cv3_synth_with_voice(ctx, text, &voice, out_n_samples);
+ }
+ 
++extern "C" int cosyvoice3_tts_synth_from_wav_streaming(struct cosyvoice3_tts_context* ctx, const char* text,
++                                                         const char* wav_path, const char* ref_text,
++                                                         cosyvoice3_tts_pcm_stream_cb cb, void* user_data) {
++    if (!ctx || !text || !wav_path || !ref_text || !*ref_text || !cb)
++        return -1;
++    if (!ctx->flow.loaded || !ctx->hift.loaded)
++        return -1;
++    cv3_voice voice;
++    if (!cv3_extract_native_runtime_voice(ctx, wav_path, ref_text, voice) &&
++        !cv3_load_runtime_voice(wav_path, ref_text, voice)) {
++        fprintf(stderr, "cosyvoice3_tts: streaming synth_from_wav: failed to bake runtime voice from '%s'\n", wav_path);
++        return -1;
++    }
++    return cv3_synth_with_voice_streaming(ctx, text, &voice, cb, user_data);
++}
++
+ extern "C" int32_t* cosyvoice3_tts_extract_speech_tokens(struct cosyvoice3_tts_context* ctx, const char* wav_path,
+                                                          const char* ref_text, int* out_n_tokens) {
+     if (out_n_tokens)
+diff --git a/src/cosyvoice3_tts.h b/src/cosyvoice3_tts.h
+index 111997f6..9670be0b 100755
+--- a/src/cosyvoice3_tts.h
++++ b/src/cosyvoice3_tts.h
+@@ -271,7 +271,16 @@ const char* cosyvoice3_tts_voice_name(struct cosyvoice3_tts_context* ctx, int id
+ // Requires init_from_file + init_flow_from_file + init_hift_from_file +
+ // init_voices_from_file to all have been called first.
+ float* cosyvoice3_tts_synth(struct cosyvoice3_tts_context* ctx, const char* text, const char* voice_name,
+-                            int* out_n_samples);
++                             int* out_n_samples);
++
++// Incremental counterpart to cosyvoice3_tts_synth. The callback receives
++// 24 kHz mono F32 PCM as CosyVoice3's AR decoder makes enough speech tokens
++// for a safe Flow/HiFT chunk. `is_final` is non-zero for the final callback;
++// the PCM pointer is valid only until the callback returns. Returns 0 on
++// success and -1 on invalid input or synthesis failure.
++typedef void (*cosyvoice3_tts_pcm_stream_cb)(const float* pcm, int n_samples, int is_final, void* user_data);
++int cosyvoice3_tts_synth_streaming(struct cosyvoice3_tts_context* ctx, const char* text, const char* voice_name,
++                                    cosyvoice3_tts_pcm_stream_cb cb, void* user_data);
+ 
+ // Runtime WAV-clone path. `wav_path` is the reference audio and
+ // `ref_text` is its transcription. Returns a malloc'd float buffer of
+@@ -279,6 +288,13 @@ float* cosyvoice3_tts_synth(struct cosyvoice3_tts_context* ctx, const char* text
+ float* cosyvoice3_tts_synth_from_wav(struct cosyvoice3_tts_context* ctx, const char* text, const char* wav_path,
+                                      const char* ref_text, int* out_n_samples);
+ 
++// Streaming variant of cosyvoice3_tts_synth_from_wav. Uses the same runtime
++// voice bake as the buffered path, then emits model-level PCM chunks through
++// `cb` with the lifetime and final-marker contract above.
++int cosyvoice3_tts_synth_from_wav_streaming(struct cosyvoice3_tts_context* ctx, const char* text,
++                                             const char* wav_path, const char* ref_text,
++                                             cosyvoice3_tts_pcm_stream_cb cb, void* user_data);
++
+ // Convenience extractors for the runtime WAV-clone path. These are
+ // thin wrappers around the same prompt bake used by
+ // `cosyvoice3_tts_synth_from_wav`.

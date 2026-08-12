@@ -1,0 +1,1 @@
+When a speech model runs locally, total generation speed is only part of the experience. The system should deliver the first natural and continuous audio early, keep computing the remainder, and preserve the final words without an audible break.

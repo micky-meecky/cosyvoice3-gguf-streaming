@@ -1,0 +1,231 @@
+diff --git a/examples/cli/crispasr_backend.h b/examples/cli/crispasr_backend.h
+index cd7c9e7b..e92c7ef1 100644
+--- a/examples/cli/crispasr_backend.h
++++ b/examples/cli/crispasr_backend.h
+@@ -200,6 +200,16 @@ public:
+         return {};
+     }
+ 
++    // Phase 0E: optionally merge a precomputed private voice bundle into the
++    // resident TTS voice table. The server serializes this operation with TTS
++    // requests. Backends that do not support it return false.
++    virtual bool reload_private_voice_bundle(const std::string& path, std::string* error) {
++        (void)path;
++        if (error)
++            *error = "backend does not support private voice bundle reload";
++        return false;
++    }
++
+     // Streaming TTS callback: invoked once per generated PCM chunk as the
+     // backend produces audio, with the last chunk flagged is_final=true.
+     // `pcm` is mono float32 at `tts_sample_rate()`.
+diff --git a/examples/cli/crispasr_backend_cosyvoice3.cpp b/examples/cli/crispasr_backend_cosyvoice3.cpp
+index 67ffa089..033420a9 100644
+--- a/examples/cli/crispasr_backend_cosyvoice3.cpp
++++ b/examples/cli/crispasr_backend_cosyvoice3.cpp
+@@ -235,6 +235,25 @@ public:
+         return out;
+     }
+ 
++    bool reload_private_voice_bundle(const std::string& path, std::string* error) override {
++        if (!ctx_) {
++            if (error)
++                *error = "CosyVoice3 context is not initialized";
++            return false;
++        }
++        if (path.empty()) {
++            if (error)
++                *error = "voice bundle path is empty";
++            return false;
++        }
++        if (cosyvoice3_tts_merge_voices_from_file(ctx_, path.c_str()) != 0) {
++            if (error)
++                *error = "failed to merge CosyVoice3 voice bundle";
++            return false;
++        }
++        return true;
++    }
++
+     void shutdown() override {
+         if (ctx_) {
+             cosyvoice3_tts_free(ctx_);
+diff --git a/examples/cli/crispasr_server.cpp b/examples/cli/crispasr_server.cpp
+index 479d159c..eaccc726 100644
+--- a/examples/cli/crispasr_server.cpp
++++ b/examples/cli/crispasr_server.cpp
+@@ -19,6 +19,7 @@
+ //        /voices, /v1/audio/voices    — aliases for llama-swap compatibility (#264)
+ //   POST /v1/voices                   — upload voice file (multipart, CAP_TTS only)
+ //   DELETE /v1/voices/:name           — delete voice file (CAP_TTS only)
++//   POST /v1/cosyvoice3/voice-reload  — opt-in private voice bundle reload
+ //
+ // Adapted from examples/server/server.cpp for multi-backend support.
+ 
+@@ -279,6 +280,20 @@ static bool is_authorized(const httplib::Request& req, const std::vector<std::st
+     return false;
+ }
+ 
++static bool valid_cosyvoice3_private_handle(const std::string& handle) {
++    // The Phase 0 cache writer derives exactly cv3_ + 40 lowercase SHA-256
++    // hex characters. Accepting only this shape prevents path traversal and
++    // keeps the HTTP API handle-based rather than path-based.
++    if (handle.size() != 44 || handle.rfind("cv3_", 0) != 0)
++        return false;
++    for (size_t i = 4; i < handle.size(); ++i) {
++        const char c = handle[i];
++        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
++            return false;
++    }
++    return true;
++}
++
+ // Parse a form field as float, returning `def` on missing or parse error.
+ static float form_float(const httplib::Request& req, const std::string& key, float def) {
+     if (!req.has_file(key) && !req.has_param(key))
+@@ -1408,6 +1423,82 @@ int crispasr_run_server(whisper_params& params, const std::string& host, int por
+         return false;
+     };
+ 
++    // Phase 0E only: dynamic private voice loading is disabled unless the
++    // operator explicitly supplies a dedicated staging directory. The request
++    // carries a cache handle, never an arbitrary filesystem path. The backend
++    // copies the bundle into its owned voice table while model_mutex is held;
++    // the staging plaintext is then removed on both success and failure.
++    std::filesystem::path cosyvoice3_reload_dir;
++    bool cosyvoice3_reload_enabled = false;
++    if (const char* env_reload_dir = std::getenv("CRISPASR_COSYVOICE3_VOICE_RELOAD_DIR");
++        env_reload_dir && env_reload_dir[0]) {
++        std::error_code ec;
++        cosyvoice3_reload_dir = std::filesystem::absolute(env_reload_dir, ec).lexically_normal();
++        const auto root_status = std::filesystem::symlink_status(cosyvoice3_reload_dir, ec);
++        if (!ec && std::filesystem::is_directory(root_status) && !std::filesystem::is_symlink(root_status)) {
++            cosyvoice3_reload_enabled = true;
++            fprintf(stderr, "crispasr-server: CosyVoice3 private voice reload enabled for '%s'\n",
++                    cosyvoice3_reload_dir.string().c_str());
++        } else {
++            fprintf(stderr, "crispasr-server: warning: ignoring invalid CRISPASR_COSYVOICE3_VOICE_RELOAD_DIR '%s'\n",
++                    env_reload_dir);
++        }
++    }
++
++    svr.Post("/v1/cosyvoice3/voice-reload", [&](const Request& req, Response& res) {
++        if (!require_auth(req, res))
++            return;
++        if (!cosyvoice3_reload_enabled) {
++            json_error(res, 404, "CosyVoice3 private voice reload is not enabled");
++            return;
++        }
++        if (asr_pool) {
++            json_error(res, 409,
++                       "CosyVoice3 private voice reload is not supported with CRISPASR_SERVER_WORKERS>1");
++            return;
++        }
++        const std::string handle = form_string(req, "handle");
++        if (!valid_cosyvoice3_private_handle(handle)) {
++            json_error(res, 400, "'handle' must match cv3_<40 lowercase hex characters>", "invalid_handle", "handle");
++            return;
++        }
++
++        const std::filesystem::path bundle_path = cosyvoice3_reload_dir / (handle + ".gguf");
++        std::error_code ec;
++        const auto bundle_status = std::filesystem::symlink_status(bundle_path, ec);
++        if (ec || !std::filesystem::is_regular_file(bundle_status) || std::filesystem::is_symlink(bundle_status)) {
++            json_error(res, 404, "voice bundle for handle was not found", "voice_bundle_not_found", "handle");
++            return;
++        }
++
++        bool loaded = false;
++        std::string load_error;
++        {
++            std::lock_guard<std::mutex> lock(model_mutex);
++            if (backend_name != "cosyvoice3-tts" || !(backend->capabilities() & CAP_TTS)) {
++                load_error = "active backend is not cosyvoice3-tts";
++            } else {
++                ready.store(false);
++                loaded = backend->reload_private_voice_bundle(bundle_path.string(), &load_error);
++                ready.store(true);
++            }
++        }
++
++        std::error_code remove_ec;
++        const bool plaintext_deleted = std::filesystem::remove(bundle_path, remove_ec) && !remove_ec;
++        if (!loaded) {
++            if (load_error.empty())
++                load_error = "failed to load CosyVoice3 voice bundle";
++            json_error(res, 500, load_error, "voice_bundle_load_failed", "handle");
++            return;
++        }
++
++        std::ostringstream body;
++        body << "{\"status\": \"ok\", \"handle\": \"" << crispasr_json_escape(handle)
++             << "\", \"plaintext_deleted\": " << (plaintext_deleted ? "true" : "false") << "}";
++        res.set_content(body.str(), "application/json");
++    });
++
+     // Phase 4b: route a transcription to a concurrent pooled worker when it is
+     // "pure ASR" — explicit language (no shared LID model), no aligner, and no
+     // punctuation/truecaser post-processing (those contexts are shared and
+diff --git a/src/cosyvoice3_tts.cpp b/src/cosyvoice3_tts.cpp
+index 0af861fb..0ce1faae 100644
+--- a/src/cosyvoice3_tts.cpp
++++ b/src/cosyvoice3_tts.cpp
+@@ -5537,6 +5537,42 @@ extern "C" int cosyvoice3_tts_init_voices_from_file(struct cosyvoice3_tts_contex
+     return 0;
+ }
+ 
++extern "C" int cosyvoice3_tts_merge_voices_from_file(struct cosyvoice3_tts_context* ctx, const char* path) {
++    if (!ctx || !path) {
++        fprintf(stderr, "cosyvoice3_tts: merge_voices: bad args\n");
++        return -1;
++    }
++    std::vector<cv3_voice> incoming;
++    std::unordered_map<std::string, int> incoming_by_name;
++    if (!cv3_load_voice_bundle_from_file(path, incoming, incoming_by_name)) {
++        fprintf(stderr, "cosyvoice3_tts: merge_voices: failed to load GGUF '%s'\n", path);
++        return -1;
++    }
++
++    // Load into local owned vectors first. A malformed bundle therefore leaves
++    // the currently usable table untouched.
++    for (auto& voice : incoming) {
++        auto it = ctx->voices.by_name.find(voice.name);
++        if (it == ctx->voices.by_name.end()) {
++            const int index = (int)ctx->voices.voices.size();
++            ctx->voices.by_name.emplace(voice.name, index);
++            ctx->voices.voices.push_back(std::move(voice));
++        } else {
++            ctx->voices.voices[(size_t)it->second] = std::move(voice);
++        }
++    }
++    ctx->voices.loaded = true;
++    if (ctx->params.verbosity >= 1) {
++        fprintf(stderr, "cosyvoice3_tts:voices merged %zu voice(s), total %zu:", incoming.size(),
++                ctx->voices.voices.size());
++        for (const auto& v : ctx->voices.voices) {
++            fprintf(stderr, " %s(T_tok=%zu,T_mel=%d)", v.name.c_str(), v.prompt_speech_tokens.size(), v.t_ref_mel);
++        }
++        fprintf(stderr, "\n");
++    }
++    return 0;
++}
++
+ extern "C" int cosyvoice3_tts_n_voices(struct cosyvoice3_tts_context* ctx) {
+     if (!ctx)
+         return 0;
+diff --git a/src/cosyvoice3_tts.h b/src/cosyvoice3_tts.h
+index 55c689e7..111997f6 100755
+--- a/src/cosyvoice3_tts.h
++++ b/src/cosyvoice3_tts.h
+@@ -247,6 +247,12 @@ float* cosyvoice3_tts_run_hift_inference(struct cosyvoice3_tts_context* ctx, con
+ // Returns 0 on success, -1 on failure.
+ int cosyvoice3_tts_init_voices_from_file(struct cosyvoice3_tts_context* ctx, const char* path);
+ 
++// Merge voices from a second `voices.gguf` into the current in-memory table.
++// Existing names are replaced; new names are appended. The bundle is fully
++// read into owned host memory before this function returns, so the caller may
++// delete `path` after a successful call. Returns 0 on success, -1 on failure.
++int cosyvoice3_tts_merge_voices_from_file(struct cosyvoice3_tts_context* ctx, const char* path);
++
+ // Number of voices loaded (0 if init_voices_from_file was not called).
+ int cosyvoice3_tts_n_voices(struct cosyvoice3_tts_context* ctx);
+ 

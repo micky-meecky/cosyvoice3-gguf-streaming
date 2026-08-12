@@ -1,0 +1,781 @@
+diff --git a/src/cosyvoice3_tts.cpp b/src/cosyvoice3_tts.cpp
+index bf1f09f8..d1806d08 100644
+--- a/src/cosyvoice3_tts.cpp
++++ b/src/cosyvoice3_tts.cpp
+@@ -3476,6 +3476,575 @@ ggml_cgraph* cv3_build_estimator_cfg_graph(cosyvoice3_tts_context* ctx, int T_me
+     return gf;
+ }
+ 
++// Sentence-internal Flow cache. CosyVoice3's streaming DiT is trained with a
++// static 50-mel-frame attention chunk (25 speech tokens at ratio 2). Once a
++// chunk is complete, later chunks cannot change its hidden states. Keep the
++// per-Euler-step, per-layer K/V tensors for those completed chunks in F16.
++// The optional GPU tier keeps whole append chunks device-resident up to a
++// bounded budget; once the budget is reached, later chunks remain on the CPU.
++// Keeping chunks intact makes their [head_dim, time, heads, CFG] layout directly
++// reusable by the next graph and avoids a host round-trip for the hot prefix.
++struct cv3_flow_stream_layer_cache {
++    std::vector<ggml_fp16_t> k;
++    std::vector<ggml_fp16_t> v;
++};
++
++struct cv3_flow_stream_gpu_layer_cache {
++    ggml_tensor* k = nullptr;
++    ggml_tensor* v = nullptr;
++};
++
++struct cv3_flow_stream_gpu_step_cache {
++    std::vector<cv3_flow_stream_gpu_layer_cache> layers;
++};
++
++struct cv3_flow_stream_gpu_chunk {
++    int frames = 0;
++    size_t bytes = 0;
++    ggml_context* ctx = nullptr;
++    ggml_backend_buffer_t buffer = nullptr;
++    std::vector<cv3_flow_stream_gpu_step_cache> steps;
++
++    ~cv3_flow_stream_gpu_chunk() {
++        if (buffer)
++            ggml_backend_buffer_free(buffer);
++        if (ctx)
++            ggml_free(ctx);
++    }
++};
++
++struct cv3_flow_stream_step_cache {
++    std::vector<cv3_flow_stream_layer_cache> layers;
++    // Last 60 frames of x immediately before this Euler step. Two causal
++    // position convolutions with kernel 31 have a total left context of 60.
++    std::vector<float> x_context;
++};
++
++struct cv3_flow_stream_cache {
++    int total_frames = 0;
++    int n_steps = 0;
++    int static_chunk_frames = 0;
++    std::vector<cv3_flow_stream_step_cache> steps;
++    std::vector<float> mu_context;
++    std::vector<float> cond_context;
++    std::vector<cv3_flow_stream_gpu_chunk*> gpu_chunks;
++    int gpu_frames = 0;
++    size_t gpu_bytes = 0;
++    size_t gpu_limit_bytes = 0;
++    bool gpu_disabled = false;
++
++    ~cv3_flow_stream_cache() {
++        for (auto* chunk : gpu_chunks)
++            delete chunk;
++    }
++};
++
++static cv3_flow_stream_gpu_chunk* cv3_create_flow_stream_gpu_chunk(cosyvoice3_tts_context* ctx, int frames,
++                                                                   int n_steps, int layers, int hd, int heads,
++                                                                   int batch) {
++    if (!ctx || !ctx->backend || ctx->backend == ctx->backend_cpu || frames <= 0 || n_steps <= 0 || layers <= 0)
++        return nullptr;
++    auto* chunk = new cv3_flow_stream_gpu_chunk();
++    chunk->frames = frames;
++    chunk->bytes = (size_t)frames * (size_t)n_steps * (size_t)layers * 2u * (size_t)hd * (size_t)heads *
++                   (size_t)batch * sizeof(ggml_fp16_t);
++    const size_t n_tensors = (size_t)n_steps * (size_t)layers * 2u;
++    ggml_init_params ip = {ggml_tensor_overhead() * n_tensors + 1024u, nullptr, true};
++    chunk->ctx = ggml_init(ip);
++    if (!chunk->ctx) {
++        delete chunk;
++        return nullptr;
++    }
++    chunk->steps.resize((size_t)n_steps);
++    for (int si = 0; si < n_steps; si++) {
++        auto& step = chunk->steps[(size_t)si];
++        step.layers.resize((size_t)layers);
++        for (int il = 0; il < layers; il++) {
++            auto& layer = step.layers[(size_t)il];
++            layer.k = ggml_new_tensor_4d(chunk->ctx, GGML_TYPE_F16, hd, frames, heads, batch);
++            layer.v = ggml_new_tensor_4d(chunk->ctx, GGML_TYPE_F16, hd, frames, heads, batch);
++        }
++    }
++    chunk->buffer = ggml_backend_alloc_ctx_tensors(chunk->ctx, ctx->backend);
++    if (!chunk->buffer) {
++        delete chunk;
++        return nullptr;
++    }
++    return chunk;
++}
++
++static bool cv3_append_time_axis_f16(std::vector<ggml_fp16_t>& dst, const std::vector<ggml_fp16_t>& add, int hd,
++                                     int old_frames, int add_frames, int heads, int batch) {
++    const size_t old_lane = (size_t)hd * (size_t)old_frames;
++    const size_t add_lane = (size_t)hd * (size_t)add_frames;
++    const size_t new_lane = old_lane + add_lane;
++    const size_t lanes = (size_t)heads * (size_t)batch;
++    if (dst.size() != old_lane * lanes || add.size() != add_lane * lanes)
++        return false;
++    std::vector<ggml_fp16_t> merged(new_lane * lanes);
++    for (size_t lane = 0; lane < lanes; lane++) {
++        if (old_lane > 0)
++            std::memcpy(merged.data() + lane * new_lane, dst.data() + lane * old_lane,
++                        old_lane * sizeof(ggml_fp16_t));
++        if (add_lane > 0)
++            std::memcpy(merged.data() + lane * new_lane + old_lane, add.data() + lane * add_lane,
++                        add_lane * sizeof(ggml_fp16_t));
++    }
++    dst.swap(merged);
++    return true;
++}
++
++static void cv3_keep_frame_tail(std::vector<float>& dst, const std::vector<float>& src, int channels,
++                                int max_frames) {
++    const int frames = channels > 0 ? (int)(src.size() / (size_t)channels) : 0;
++    const int keep = std::min(frames, max_frames);
++    dst.assign(src.end() - (size_t)keep * (size_t)channels, src.end());
++}
++
++// Build one cached B=2 CFG estimator append. Only the new frames traverse the
++// 22 DiT blocks. Past K/V is supplied per layer; the shared mask allows every
++// query to see all prior chunks and its own 50-frame chunk, exactly matching
++// upstream subsequent_chunk_mask(static_chunk_size=50).
++ggml_cgraph* cv3_build_estimator_cfg_stream_append_graph(
++    cosyvoice3_tts_context* ctx, int context_frames, int new_frames, int past_frames, int host_past_frames,
++    const std::vector<cv3_flow_stream_gpu_chunk*>& gpu_chunks, int step_idx) {
++    const auto& fh = ctx->flow.hp;
++    const auto& f = ctx->flow;
++    const int mel = (int)fh.mel_dim;
++    const int spk_out = (int)fh.spk_dim_out;
++    const int dit_dim = (int)fh.dit_dim;
++    const int n_h = (int)fh.dit_heads;
++    const int hd = (int)fh.dit_head_dim;
++    const int L = (int)fh.n_dit_layers;
++    const int B = 2;
++    const int window_frames = context_frames + new_frames;
++    const int key_frames = past_frames + new_frames;
++    const float ln_eps = 1e-6f;
++    const float attn_scale = 1.0f / std::sqrt((float)hd);
++
++    ggml_init_params ip = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
++    ggml_context* ctx0 = ggml_init(ip);
++    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
++
++    auto input_2d = [&](const char* name) {
++        ggml_tensor* t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, mel, window_frames);
++        ggml_set_input(t);
++        ggml_set_name(t, name);
++        return t;
++    };
++    ggml_tensor* x = input_2d("stream_cfg_x");
++    ggml_tensor* mu = input_2d("stream_cfg_mu");
++    ggml_tensor* cond = input_2d("stream_cfg_cond");
++    ggml_tensor* spk = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, spk_out);
++    ggml_set_input(spk);
++    ggml_set_name(spk, "stream_cfg_spk");
++    ggml_tensor* sin_emb = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 256);
++    ggml_set_input(sin_emb);
++    ggml_set_name(sin_emb, "stream_cfg_sin_emb");
++    ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, new_frames);
++    ggml_set_input(positions);
++    ggml_set_name(positions, "stream_cfg_positions");
++    ggml_tensor* attn_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, key_frames, new_frames);
++    ggml_set_input(attn_mask);
++    ggml_set_name(attn_mask, "stream_cfg_mask");
++
++    ggml_tensor* t_emb = ggml_add(ctx0, ggml_mul_mat(ctx0, f.dit_time_mlp_0_w, sin_emb), f.dit_time_mlp_0_b);
++    t_emb = ggml_silu(ctx0, t_emb);
++    t_emb = ggml_add(ctx0, ggml_mul_mat(ctx0, f.dit_time_mlp_2_w, t_emb), f.dit_time_mlp_2_b);
++    ggml_tensor* t_silu = ggml_silu(ctx0, t_emb);
++
++    auto input_branch = [&](ggml_tensor* branch_mu, ggml_tensor* branch_spk, ggml_tensor* branch_cond) {
++        ggml_tensor* spk_template = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, spk_out, window_frames);
++        ggml_tensor* spk_bc = ggml_repeat(ctx0, branch_spk, spk_template);
++        ggml_tensor* catted =
++            ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, x, branch_cond, 0), branch_mu, 0), spk_bc, 0);
++        ggml_tensor* proj = ggml_add(ctx0, ggml_mul_mat(ctx0, f.dit_in_proj_w, catted), f.dit_in_proj_b);
++        ggml_tensor* pos = cv3_causal_grouped_conv1d(ctx0, proj, f.dit_conv_pos_c1_w, f.dit_conv_pos_c1_b);
++        pos = cv3_mish(ctx0, pos);
++        pos = cv3_causal_grouped_conv1d(ctx0, pos, f.dit_conv_pos_c2_w, f.dit_conv_pos_c2_b);
++        pos = cv3_mish(ctx0, pos);
++        ggml_tensor* full_h = ggml_add(ctx0, pos, proj);
++        ggml_tensor* current = ggml_view_2d(ctx0, full_h, dit_dim, new_frames, full_h->nb[1],
++                                            (size_t)context_frames * full_h->nb[1]);
++        return ggml_cont(ctx0, current);
++    };
++
++    ggml_tensor* zero_mu = ggml_scale(ctx0, mu, 0.0f);
++    ggml_tensor* zero_cond = ggml_scale(ctx0, cond, 0.0f);
++    ggml_tensor* zero_spk = ggml_scale(ctx0, spk, 0.0f);
++    ggml_tensor* h_c = ggml_reshape_3d(ctx0, input_branch(mu, spk, cond), dit_dim, new_frames, 1);
++    ggml_tensor* h_u = ggml_reshape_3d(ctx0, input_branch(zero_mu, zero_spk, zero_cond), dit_dim, new_frames, 1);
++    ggml_tensor* h = ggml_concat(ctx0, h_c, h_u, 2);
++
++    for (int il = 0; il < L; il++) {
++        const auto& b = f.blocks[(size_t)il];
++        ggml_tensor* mod = ggml_add(ctx0, ggml_mul_mat(ctx0, b.adaln_w, t_silu), b.adaln_b);
++        const size_t fs = sizeof(float);
++        auto chunk = [&](int idx) { return ggml_view_1d(ctx0, mod, dit_dim, (size_t)(idx * dit_dim) * fs); };
++        ggml_tensor* shift_msa = chunk(0);
++        ggml_tensor* scale_msa = chunk(1);
++        ggml_tensor* gate_msa = chunk(2);
++        ggml_tensor* shift_mlp = chunk(3);
++        ggml_tensor* scale_mlp = chunk(4);
++        ggml_tensor* gate_mlp = chunk(5);
++
++        ggml_tensor* lnx_a = ggml_norm(ctx0, h, ln_eps);
++        ggml_tensor* h_a = ggml_add(ctx0, lnx_a, ggml_mul(ctx0, lnx_a, scale_msa));
++        h_a = ggml_add(ctx0, h_a, shift_msa);
++        ggml_tensor* Q = ggml_add(ctx0, ggml_mul_mat(ctx0, b.attn_q_w, h_a), b.attn_q_b);
++        ggml_tensor* K = ggml_add(ctx0, ggml_mul_mat(ctx0, b.attn_k_w, h_a), b.attn_k_b);
++        ggml_tensor* V = ggml_add(ctx0, ggml_mul_mat(ctx0, b.attn_v_w, h_a), b.attn_v_b);
++        Q = ggml_reshape_4d(ctx0, Q, dit_dim, 1, new_frames, B);
++        K = ggml_reshape_4d(ctx0, K, dit_dim, 1, new_frames, B);
++        Q = ggml_rope_ext(ctx0, Q, positions, nullptr, hd, GGML_ROPE_TYPE_NORMAL, 0, fh.rope_theta, 1.0f, 0.0f,
++                          1.0f, 0.0f, 0.0f);
++        K = ggml_rope_ext(ctx0, K, positions, nullptr, hd, GGML_ROPE_TYPE_NORMAL, 0, fh.rope_theta, 1.0f, 0.0f,
++                          1.0f, 0.0f, 0.0f);
++        Q = ggml_reshape_4d(ctx0, Q, hd, n_h, new_frames, B);
++        K = ggml_reshape_4d(ctx0, K, hd, n_h, new_frames, B);
++        V = ggml_reshape_4d(ctx0, V, hd, n_h, new_frames, B);
++        Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
++        K = ggml_cont(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3));
++        V = ggml_cont(ctx0, ggml_permute(ctx0, V, 0, 2, 1, 3));
++
++        ggml_tensor* K_new = ggml_cont(ctx0, ggml_cast(ctx0, K, GGML_TYPE_F16));
++        ggml_tensor* V_new = ggml_cont(ctx0, ggml_cast(ctx0, V, GGML_TYPE_F16));
++        char name[64];
++        std::snprintf(name, sizeof(name), "stream_cfg_k_new_%02d", il);
++        ggml_set_name(K_new, name);
++        ggml_set_output(K_new);
++        ggml_build_forward_expand(gf, K_new);
++        std::snprintf(name, sizeof(name), "stream_cfg_v_new_%02d", il);
++        ggml_set_name(V_new, name);
++        ggml_set_output(V_new);
++        ggml_build_forward_expand(gf, V_new);
++
++        ggml_tensor* K_full = nullptr;
++        ggml_tensor* V_full = nullptr;
++        for (const auto* gpu_chunk : gpu_chunks) {
++            if (!gpu_chunk || step_idx < 0 || step_idx >= (int)gpu_chunk->steps.size() ||
++                il >= (int)gpu_chunk->steps[(size_t)step_idx].layers.size())
++                continue;
++            const auto& gpu_layer = gpu_chunk->steps[(size_t)step_idx].layers[(size_t)il];
++            K_full = K_full ? ggml_concat(ctx0, K_full, gpu_layer.k, 1) : gpu_layer.k;
++            V_full = V_full ? ggml_concat(ctx0, V_full, gpu_layer.v, 1) : gpu_layer.v;
++        }
++        if (host_past_frames > 0) {
++            ggml_tensor* K_past = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, hd, host_past_frames, n_h, B);
++            std::snprintf(name, sizeof(name), "stream_cfg_k_past_%02d", il);
++            ggml_set_name(K_past, name);
++            ggml_set_input(K_past);
++            ggml_tensor* V_past = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, hd, host_past_frames, n_h, B);
++            std::snprintf(name, sizeof(name), "stream_cfg_v_past_%02d", il);
++            ggml_set_name(V_past, name);
++            ggml_set_input(V_past);
++            K_full = K_full ? ggml_concat(ctx0, K_full, K_past, 1) : K_past;
++            V_full = V_full ? ggml_concat(ctx0, V_full, V_past, 1) : V_past;
++        }
++        K_full = K_full ? ggml_concat(ctx0, K_full, K_new, 1) : K_new;
++        V_full = V_full ? ggml_concat(ctx0, V_full, V_new, 1) : V_new;
++        ggml_tensor* attn = ggml_flash_attn_ext(ctx0, Q, K_full, V_full, attn_mask, attn_scale, 0.0f, 0.0f);
++        attn = ggml_reshape_3d(ctx0, attn, dit_dim, new_frames, B);
++        attn = ggml_add(ctx0, ggml_mul_mat(ctx0, b.attn_o_w, attn), b.attn_o_b);
++        ggml_tensor* h_attn = ggml_add(ctx0, h, ggml_mul(ctx0, attn, gate_msa));
++
++        ggml_tensor* lnx_f = ggml_norm(ctx0, h_attn, ln_eps);
++        ggml_tensor* h_f = ggml_add(ctx0, lnx_f, ggml_mul(ctx0, lnx_f, scale_mlp));
++        h_f = ggml_add(ctx0, h_f, shift_mlp);
++        ggml_tensor* ff = ggml_add(ctx0, ggml_mul_mat(ctx0, b.ffn_l1_w, h_f), b.ffn_l1_b);
++        ff = ggml_gelu(ctx0, ff);
++        ff = ggml_add(ctx0, ggml_mul_mat(ctx0, b.ffn_l2_w, ff), b.ffn_l2_b);
++        h = ggml_add(ctx0, h_attn, ggml_mul(ctx0, ff, gate_mlp));
++    }
++
++    ggml_tensor* nmod = ggml_add(ctx0, ggml_mul_mat(ctx0, f.dit_norm_out_w, t_silu), f.dit_norm_out_b);
++    const size_t fs = sizeof(float);
++    ggml_tensor* nscale = ggml_view_1d(ctx0, nmod, dit_dim, 0);
++    ggml_tensor* nshift = ggml_view_1d(ctx0, nmod, dit_dim, (size_t)dit_dim * fs);
++    ggml_tensor* lnx = ggml_norm(ctx0, h, ln_eps);
++    ggml_tensor* normed = ggml_add(ctx0, lnx, ggml_mul(ctx0, lnx, nscale));
++    normed = ggml_add(ctx0, normed, nshift);
++    ggml_tensor* dphi = ggml_add(ctx0, ggml_mul_mat(ctx0, f.dit_proj_out_w, normed), f.dit_proj_out_b);
++    ggml_set_name(dphi, "stream_cfg_dphi");
++    ggml_set_output(dphi);
++    ggml_build_forward_expand(gf, dphi);
++    ggml_free(ctx0);
++    return gf;
++}
++
++static bool cv3_run_estimator_cfg_stream_append(cosyvoice3_tts_context* ctx, const std::vector<float>& x_window,
++                                                const std::vector<float>& mu_window,
++                                                const std::vector<float>& cond_window, int context_frames,
++                                                int new_frames, int past_frames, int host_past_frames,
++                                                int static_chunk_frames,
++                                                const float* spks, const float* sin_emb_t,
++                                                cv3_flow_stream_cache& flow_cache, int step_idx,
++                                                cv3_flow_stream_gpu_chunk* gpu_target,
++                                                bool keep_append_cache,
++                                                cv3_flow_stream_step_cache& cache, std::vector<float>& dphi_out) {
++    const int mel = (int)ctx->flow.hp.mel_dim;
++    const int spk_out = (int)ctx->flow.hp.spk_dim_out;
++    const int hd = (int)ctx->flow.hp.dit_head_dim;
++    const int heads = (int)ctx->flow.hp.dit_heads;
++    const int layers = (int)ctx->flow.hp.n_dit_layers;
++    const int batch = 2;
++    const int window_frames = context_frames + new_frames;
++    const int key_frames = past_frames + new_frames;
++    if ((int)cache.layers.size() != layers || static_chunk_frames <= 0)
++        return false;
++
++    ggml_cgraph* gf = cv3_build_estimator_cfg_stream_append_graph(
++        ctx, context_frames, new_frames, past_frames, host_past_frames, flow_cache.gpu_chunks, step_idx);
++    if (!gf)
++        return false;
++    cv3_sched_reset(ctx);
++    if (!cv3_sched_alloc(ctx, gf))
++        return false;
++    auto set_t = [&](const char* name, const void* data, size_t bytes) {
++        ggml_tensor* t = ggml_graph_get_tensor(gf, name);
++        if (!t)
++            return false;
++        ggml_backend_tensor_set(t, data, 0, bytes);
++        return true;
++    };
++    const size_t window_bytes = (size_t)mel * (size_t)window_frames * sizeof(float);
++    if (x_window.size() * sizeof(float) != window_bytes || mu_window.size() * sizeof(float) != window_bytes ||
++        cond_window.size() * sizeof(float) != window_bytes ||
++        !set_t("stream_cfg_x", x_window.data(), window_bytes) ||
++        !set_t("stream_cfg_mu", mu_window.data(), window_bytes) ||
++        !set_t("stream_cfg_cond", cond_window.data(), window_bytes) ||
++        !set_t("stream_cfg_spk", spks, (size_t)spk_out * sizeof(float)) ||
++        !set_t("stream_cfg_sin_emb", sin_emb_t, 256 * sizeof(float)))
++        return false;
++
++    std::vector<int32_t> positions((size_t)new_frames);
++    for (int i = 0; i < new_frames; i++)
++        positions[(size_t)i] = past_frames + i;
++    if (!set_t("stream_cfg_positions", positions.data(), positions.size() * sizeof(int32_t)))
++        return false;
++
++    std::vector<ggml_fp16_t> mask((size_t)key_frames * (size_t)new_frames);
++    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
++    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
++    for (int q = 0; q < new_frames; q++) {
++        const int global_q = past_frames + q;
++        const int chunk_end = std::min(key_frames, ((global_q / static_chunk_frames) + 1) * static_chunk_frames);
++        for (int k = 0; k < key_frames; k++)
++            mask[(size_t)q * (size_t)key_frames + (size_t)k] = k < chunk_end ? zero : neg_inf;
++    }
++    if (!set_t("stream_cfg_mask", mask.data(), mask.size() * sizeof(ggml_fp16_t)))
++        return false;
++
++    if (host_past_frames > 0) {
++        const size_t expected = (size_t)hd * (size_t)host_past_frames * (size_t)heads * (size_t)batch;
++        char name[64];
++        for (int il = 0; il < layers; il++) {
++            const auto& layer = cache.layers[(size_t)il];
++            if (layer.k.size() != expected || layer.v.size() != expected)
++                return false;
++            std::snprintf(name, sizeof(name), "stream_cfg_k_past_%02d", il);
++            if (!set_t(name, layer.k.data(), layer.k.size() * sizeof(ggml_fp16_t)))
++                return false;
++            std::snprintf(name, sizeof(name), "stream_cfg_v_past_%02d", il);
++            if (!set_t(name, layer.v.data(), layer.v.size() * sizeof(ggml_fp16_t)))
++                return false;
++        }
++    }
++    if (cv3_sched_compute(ctx, gf) != GGML_STATUS_SUCCESS) {
++        fprintf(stderr, "cosyvoice3_tts: cached streaming CFG estimator compute failed\n");
++        return false;
++    }
++
++    ggml_tensor* dphi = ggml_graph_get_tensor(gf, "stream_cfg_dphi");
++    if (!dphi)
++        return false;
++    dphi_out.resize((size_t)mel * (size_t)new_frames * (size_t)batch);
++    ggml_backend_tensor_get(dphi, dphi_out.data(), 0, dphi_out.size() * sizeof(float));
++
++    const size_t added = (size_t)hd * (size_t)new_frames * (size_t)heads * (size_t)batch;
++    std::vector<std::vector<ggml_fp16_t>> new_k;
++    std::vector<std::vector<ggml_fp16_t>> new_v;
++    if (!gpu_target && keep_append_cache) {
++        new_k.resize((size_t)layers);
++        new_v.resize((size_t)layers);
++    }
++    char name[64];
++    for (int il = 0; il < layers; il++) {
++        std::snprintf(name, sizeof(name), "stream_cfg_k_new_%02d", il);
++        ggml_tensor* kt = ggml_graph_get_tensor(gf, name);
++        std::snprintf(name, sizeof(name), "stream_cfg_v_new_%02d", il);
++        ggml_tensor* vt = ggml_graph_get_tensor(gf, name);
++        if (!kt || !vt)
++            return false;
++        if (gpu_target) {
++            if (step_idx < 0 || step_idx >= (int)gpu_target->steps.size() ||
++                il >= (int)gpu_target->steps[(size_t)step_idx].layers.size())
++                return false;
++            auto& target = gpu_target->steps[(size_t)step_idx].layers[(size_t)il];
++            if (!target.k || !target.v || ggml_nelements(target.k) != (int64_t)added ||
++                ggml_nelements(target.v) != (int64_t)added)
++                return false;
++            ggml_backend_tensor_copy(kt, target.k);
++            ggml_backend_tensor_copy(vt, target.v);
++        } else if (keep_append_cache) {
++            new_k[(size_t)il].resize(added);
++            new_v[(size_t)il].resize(added);
++            ggml_backend_tensor_get(kt, new_k[(size_t)il].data(), 0, added * sizeof(ggml_fp16_t));
++            ggml_backend_tensor_get(vt, new_v[(size_t)il].data(), 0, added * sizeof(ggml_fp16_t));
++        }
++    }
++    if (!gpu_target && keep_append_cache) {
++        for (int il = 0; il < layers; il++) {
++            auto& layer = cache.layers[(size_t)il];
++            if (!cv3_append_time_axis_f16(layer.k, new_k[(size_t)il], hd, host_past_frames, new_frames, heads,
++                                          batch) ||
++                !cv3_append_time_axis_f16(layer.v, new_v[(size_t)il], hd, host_past_frames, new_frames, heads,
++                                          batch))
++                return false;
++        }
++    }
++    return true;
++}
++
++static size_t cv3_flow_stream_cache_bytes(const cv3_flow_stream_cache& cache) {
++    size_t bytes = cache.mu_context.size() * sizeof(float) + cache.cond_context.size() * sizeof(float);
++    for (const auto& step : cache.steps) {
++        bytes += step.x_context.size() * sizeof(float);
++        for (const auto& layer : step.layers)
++            bytes += (layer.k.size() + layer.v.size()) * sizeof(ggml_fp16_t);
++    }
++    return bytes;
++}
++
++static bool cv3_run_solve_euler_stream_append(cosyvoice3_tts_context* ctx, const float* mu, int T_mel,
++                                               const float* spks_proj, const float* cond, const float* x_init,
++                                               int n_steps, float cfg_rate, int static_chunk_frames,
++                                               cv3_flow_stream_cache& cache, bool keep_append_cache,
++                                               std::vector<float>& mel_new) {
++    if (!ctx || !mu || !spks_proj || !cond || !x_init || T_mel <= cache.total_frames || n_steps <= 0 ||
++        cfg_rate < 0.0f || static_chunk_frames <= 0)
++        return false;
++    const int mel = (int)ctx->flow.hp.mel_dim;
++    const int layers = (int)ctx->flow.hp.n_dit_layers;
++    const int old_frames = cache.total_frames;
++    const int new_frames = T_mel - old_frames;
++    const int context_frames = std::min(60, old_frames);
++    const int host_past_frames = old_frames - cache.gpu_frames;
++    if (host_past_frames < 0)
++        return false;
++
++    if (cache.steps.empty()) {
++        cache.n_steps = n_steps;
++        cache.static_chunk_frames = static_chunk_frames;
++        cache.steps.resize((size_t)n_steps);
++        for (auto& step : cache.steps)
++            step.layers.resize((size_t)layers);
++    }
++    if (cache.n_steps != n_steps || cache.static_chunk_frames != static_chunk_frames ||
++        (int)cache.steps.size() != n_steps)
++        return false;
++
++    std::vector<float> mu_window;
++    std::vector<float> cond_window;
++    mu_window.reserve((size_t)(context_frames + new_frames) * (size_t)mel);
++    cond_window.reserve((size_t)(context_frames + new_frames) * (size_t)mel);
++    mu_window.insert(mu_window.end(), cache.mu_context.end() - (size_t)context_frames * (size_t)mel,
++                     cache.mu_context.end());
++    cond_window.insert(cond_window.end(), cache.cond_context.end() - (size_t)context_frames * (size_t)mel,
++                       cache.cond_context.end());
++    mu_window.insert(mu_window.end(), mu + (size_t)old_frames * (size_t)mel,
++                     mu + (size_t)T_mel * (size_t)mel);
++    cond_window.insert(cond_window.end(), cond + (size_t)old_frames * (size_t)mel,
++                       cond + (size_t)T_mel * (size_t)mel);
++
++    std::vector<float> x_current(x_init + (size_t)old_frames * (size_t)mel,
++                                 x_init + (size_t)T_mel * (size_t)mel);
++    std::vector<double> t_span((size_t)n_steps + 1);
++    for (int k = 0; k <= n_steps; k++) {
++        const double u = (double)k / (double)n_steps;
++        t_span[(size_t)k] = 1.0 - std::cos(u * 0.5 * M_PI);
++    }
++    double t = t_span[0];
++    double dt = t_span[1] - t_span[0];
++    cv3_flow_stream_gpu_chunk* gpu_target = nullptr;
++    if (keep_append_cache && cache.gpu_limit_bytes > 0 && !cache.gpu_disabled) {
++        const int hd = (int)ctx->flow.hp.dit_head_dim;
++        const int heads = (int)ctx->flow.hp.dit_heads;
++        const size_t append_bytes = (size_t)new_frames * (size_t)n_steps * (size_t)layers * 2u * (size_t)hd *
++                                    (size_t)heads * 2u * sizeof(ggml_fp16_t);
++        if (append_bytes <= cache.gpu_limit_bytes - std::min(cache.gpu_bytes, cache.gpu_limit_bytes)) {
++            gpu_target = cv3_create_flow_stream_gpu_chunk(ctx, new_frames, n_steps, layers, hd, heads, 2);
++            if (!gpu_target) {
++                cache.gpu_disabled = true;
++                if (cosyvoice3_bench_enabled())
++                    std::fprintf(stderr, "  cosyvoice3_stream_cache: GPU allocation failed; using host fallback\n");
++            }
++        } else {
++            cache.gpu_disabled = true;
++            if (cosyvoice3_bench_enabled())
++                std::fprintf(stderr,
++                             "  cosyvoice3_stream_cache: GPU budget reached (used=%.1f MiB append=%.1f MiB "
++                             "limit=%.1f MiB); using host fallback\n",
++                             (double)cache.gpu_bytes / 1048576.0, (double)append_bytes / 1048576.0,
++                             (double)cache.gpu_limit_bytes / 1048576.0);
++        }
++    }
++    for (int step_idx = 0; step_idx < n_steps; step_idx++) {
++        auto& step_cache = cache.steps[(size_t)step_idx];
++        if ((int)step_cache.x_context.size() != context_frames * mel) {
++            delete gpu_target;
++            return false;
++        }
++        std::vector<float> x_window;
++        x_window.reserve((size_t)(context_frames + new_frames) * (size_t)mel);
++        x_window.insert(x_window.end(), step_cache.x_context.end() - (size_t)context_frames * (size_t)mel,
++                        step_cache.x_context.end());
++        x_window.insert(x_window.end(), x_current.begin(), x_current.end());
++        std::vector<float> sin_emb = cv3_compute_sin_emb((float)t, 256);
++        std::vector<float> cfg_pair;
++        if (!cv3_run_estimator_cfg_stream_append(ctx, x_window, mu_window, cond_window, context_frames, new_frames,
++                                                 old_frames, host_past_frames, static_chunk_frames, spks_proj,
++                                                 sin_emb.data(), cache, step_idx, gpu_target, keep_append_cache,
++                                                 step_cache, cfg_pair)) {
++            delete gpu_target;
++            return false;
++        }
++        cv3_keep_frame_tail(step_cache.x_context, x_window, mel, 60);
++
++        const size_t frame_values = (size_t)mel * (size_t)new_frames;
++        const float w_cond = 1.0f + cfg_rate;
++        const float w_unc = cfg_rate;
++        const float dtf = (float)dt;
++        if (cfg_pair.size() != frame_values * 2) {
++            delete gpu_target;
++            return false;
++        }
++        for (size_t i = 0; i < frame_values; i++)
++            x_current[i] += dtf * (w_cond * cfg_pair[i] - w_unc * cfg_pair[frame_values + i]);
++        t += dt;
++        if (step_idx + 1 < n_steps)
++            dt = t_span[(size_t)step_idx + 2] - t;
++    }
++
++    cv3_keep_frame_tail(cache.mu_context, mu_window, mel, 60);
++    cv3_keep_frame_tail(cache.cond_context, cond_window, mel, 60);
++    if (gpu_target) {
++        cache.gpu_frames += new_frames;
++        cache.gpu_bytes += gpu_target->bytes;
++        cache.gpu_chunks.push_back(gpu_target);
++    }
++    cache.total_frames = T_mel;
++    mel_new.swap(x_current);
++    if (cosyvoice3_bench_enabled()) {
++        std::fprintf(stderr,
++                     "  cosyvoice3_stream_cache: frames=%d append=%d gpu_frames=%d gpu_cache=%.1f MiB "
++                     "host_cache=%.1f MiB\n",
++                     T_mel, new_frames, cache.gpu_frames, (double)cache.gpu_bytes / 1048576.0,
++                     (double)cv3_flow_stream_cache_bytes(cache) / 1048576.0);
++    }
++    return true;
++}
++
+ float* cv3_run_estimator_cfg(cosyvoice3_tts_context* ctx, const float* x, int T_mel, const float* mu, const float* spks,
+                              const float* cond, const float* mu_zero, const float* spks_zero, const float* cond_zero,
+                              const float* sin_emb_t) {
+@@ -6032,11 +6601,12 @@ float* cv3_synth_with_voice(cosyvoice3_tts_context* ctx, const char* text, const
+ 
+ // CosyVoice3's official streaming path emits the first chunk after one
+ // token-hop plus the Flow pre-lookahead, then increases the hop length to
+-// trade a little latency for throughput. Flow and HiFT are deliberately
+-// replayed over the generated prefix: both are causal, so the newly stable
+-// suffix can be appended without waiting for the AR decoder to finish the
+-// sentence. This mirrors CosyVoice3Model::tts(stream=True), including its
+-// prompt-token alignment and three-token Flow lookahead.
++// trade a little latency for throughput. The compatibility path replays Flow
++// and HiFT over the generated prefix. When the sentence-level Flow cache is
++// enabled, completed static-attention chunks instead reuse their DiT K/V;
++// HiFT still replays its accumulated mel and emits only the new PCM suffix.
++// This preserves CosyVoice3Model::tts(stream=True)'s prompt alignment and
++// three-token Flow lookahead without waiting for AR to finish the sentence.
+ int cv3_synth_with_voice_streaming(cosyvoice3_tts_context* ctx, const char* text, const cv3_voice* voice,
+                                    cosyvoice3_tts_pcm_stream_cb cb, void* user_data) {
+     if (!ctx || !text || !voice || !cb)
+@@ -6141,6 +6711,29 @@ int cv3_synth_with_voice_streaming(cosyvoice3_tts_context* ctx, const char* text
+     int emitted_tokens = 0;
+     int emitted_samples = 0;
+     int emitted_chunks = 0;
++    const bool flow_stream_cache_enabled = cv3_env_true("CRISPASR_COSYVOICE3_FLOW_STREAM_CACHE");
++    const bool flow_stream_cache_verify_enabled =
++        cv3_env_true("CRISPASR_COSYVOICE3_FLOW_STREAM_CACHE_VERIFY");
++    cv3_flow_stream_cache flow_stream_cache;
++    if (flow_stream_cache_enabled && !flow_stream_cache_verify_enabled && ctx->backend != ctx->backend_cpu) {
++        if (const char* gpu_mb = crispasr_env::get("CRISPASR_COSYVOICE3_FLOW_GPU_CACHE_MB")) {
++            char* end = nullptr;
++            const long parsed = std::strtol(gpu_mb, &end, 10);
++            if (end != gpu_mb && *end == '\0' && parsed >= 1 && parsed <= 4096)
++                flow_stream_cache.gpu_limit_bytes = (size_t)parsed * 1024u * 1024u;
++            else if (ctx->params.verbosity >= 1)
++                std::fprintf(stderr,
++                             "cosyvoice3_tts: ignoring invalid FLOW_GPU_CACHE_MB='%s' (expected 1..4096)\n",
++                             gpu_mb);
++        }
++    }
++    if (flow_stream_cache_enabled && cosyvoice3_bench_enabled()) {
++        if (flow_stream_cache.gpu_limit_bytes > 0)
++            fprintf(stderr, "cosyvoice3_tts: sentence-internal Flow K/V cache enabled (GPU-first F16, %.0f MiB cap)\n",
++                    (double)flow_stream_cache.gpu_limit_bytes / 1048576.0);
++        else
++            fprintf(stderr, "cosyvoice3_tts: sentence-internal Flow K/V cache enabled (host F16)\n");
++    }
+ 
+     // Render the stable generated-token prefix. `n_to_emit` deliberately
+     // excludes the available lookahead tokens: their influence enters through
+@@ -6156,11 +6749,21 @@ int cv3_synth_with_voice_streaming(cosyvoice3_tts_context* ctx, const char* text
+         if (n_source < n_after || n_source > (int)generated.size())
+             return false;
+ 
++        if (cosyvoice3_bench_enabled()) {
++            std::fprintf(stderr,
++                         "  cosyvoice3_stream: chunk=%d final=%d emitted_tokens=%d add_tokens=%d source_tokens=%d\n",
++                         emitted_chunks + 1, is_final ? 1 : 0, emitted_tokens, n_to_emit, n_source);
++        }
++
+         std::vector<int32_t> full_tokens;
+         full_tokens.reserve(prompt_tokens.size() + (size_t)n_source);
+         full_tokens.insert(full_tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
+         full_tokens.insert(full_tokens.end(), generated.begin(), generated.begin() + n_source);
+-        std::vector<float> mu = cv3_run_pre_la_and_interleave(ctx, full_tokens);
++        std::vector<float> mu;
++        {
++            cosyvoice3_bench_stage _b("stream_pre_la+interleave");
++            mu = cv3_run_pre_la_and_interleave(ctx, full_tokens);
++        }
+ 
+         const int T_mel_total = (prompt_token_len + n_after) * mel_ratio;
+         const size_t full_mu_floats = (size_t)T_mel_total * (size_t)mel;
+@@ -6171,24 +6774,119 @@ int cv3_synth_with_voice_streaming(cosyvoice3_tts_context* ctx, const char* text
+         if (T_ref_mel > 0)
+             std::memcpy(cond.data(), voice->ref_mel.data(), (size_t)T_ref_mel * (size_t)mel * sizeof(float));
+         std::vector<float> x_init = cv3_seeded_gaussian(full_mu_floats, /*seed*/ 0);
+-        float* mel_full = cosyvoice3_tts_solve_flow_euler(ctx, mu.data(), T_mel_total, spks_proj.data(), cond.data(),
+-                                                          x_init.data(), flow_steps, ctx->flow.hp.cfm_inference_cfg_rate);
+-        if (!mel_full)
+-            return false;
+-
+         const int T_mel_out = n_after * mel_ratio;
+         const int old_frames = emitted_tokens * mel_ratio;
+         if (old_frames > T_mel_out) {
+-            free(mel_full);
+             return false;
+         }
+-        emitted_mel.insert(emitted_mel.end(), mel_full + (size_t)(T_ref_mel + old_frames) * (size_t)mel,
+-                           mel_full + (size_t)(T_ref_mel + T_mel_out) * (size_t)mel);
+-        free(mel_full);
++        if (flow_stream_cache_enabled) {
++            const int flow_old_frames = flow_stream_cache.total_frames;
++            std::vector<float> mel_append;
++            {
++                cosyvoice3_bench_stage _b("stream_flow_euler_cached");
++                if (!cv3_run_solve_euler_stream_append(
++                        ctx, mu.data(), T_mel_total, spks_proj.data(), cond.data(), x_init.data(), flow_steps,
++                        ctx->flow.hp.cfm_inference_cfg_rate, native_token_hop * mel_ratio, flow_stream_cache,
++                        !is_final || flow_stream_cache_verify_enabled, mel_append))
++                    return false;
++            }
++            const int emit_begin = T_ref_mel + old_frames;
++            const int emit_end = T_ref_mel + T_mel_out;
++            const int append_begin = emit_begin - flow_old_frames;
++            const int append_end = emit_end - flow_old_frames;
++            const int append_frames = (int)(mel_append.size() / (size_t)mel);
++            if (append_begin < 0 || append_end < append_begin || append_end > append_frames)
++                return false;
++            emitted_mel.insert(emitted_mel.end(), mel_append.begin() + (size_t)append_begin * (size_t)mel,
++                               mel_append.begin() + (size_t)append_end * (size_t)mel);
++            if (flow_stream_cache_verify_enabled) {
++                cv3_flow_stream_cache reference_cache;
++                std::vector<float> reference_full;
++                if (!cv3_run_solve_euler_stream_append(
++                        ctx, mu.data(), T_mel_total, spks_proj.data(), cond.data(), x_init.data(), flow_steps,
++                        ctx->flow.hp.cfm_inference_cfg_rate, native_token_hop * mel_ratio, reference_cache,
++                        true, reference_full))
++                    return false;
++                const size_t generated_values = emitted_mel.size();
++                const size_t reference_offset = (size_t)T_ref_mel * (size_t)mel;
++                if (reference_offset + generated_values > reference_full.size())
++                    return false;
++                double abs_sum = 0.0;
++                double sq_sum = 0.0;
++                float max_abs = 0.0f;
++                size_t above_1e3 = 0;
++                for (size_t i = 0; i < generated_values; i++) {
++                    const float delta = std::fabs(emitted_mel[i] - reference_full[reference_offset + i]);
++                    abs_sum += delta;
++                    sq_sum += (double)delta * (double)delta;
++                    max_abs = std::max(max_abs, delta);
++                    above_1e3 += delta > 1e-3f ? 1 : 0;
++                }
++                const double denom = generated_values > 0 ? (double)generated_values : 1.0;
++                std::fprintf(stderr,
++                             "cosyvoice3_tts: Flow stream cache verify chunk=%d values=%zu max_abs=%.7g "
++                             "mean_abs=%.7g rms=%.7g above_1e-3=%zu\n",
++                             emitted_chunks + 1, generated_values, max_abs, abs_sum / denom,
++                             std::sqrt(sq_sum / denom), above_1e3);
++                bool reported_kv = false;
++                for (size_t si = 0; si < flow_stream_cache.steps.size() && !reported_kv; si++) {
++                    const auto& actual_step = flow_stream_cache.steps[si];
++                    const auto& reference_step = reference_cache.steps[si];
++                    for (size_t li = 0; li < actual_step.layers.size() && !reported_kv; li++) {
++                        const auto& actual_layer = actual_step.layers[li];
++                        const auto& reference_layer = reference_step.layers[li];
++                        if (actual_layer.k.size() != reference_layer.k.size() ||
++                            actual_layer.v.size() != reference_layer.v.size()) {
++                            std::fprintf(stderr,
++                                         "cosyvoice3_tts: Flow stream cache KV size mismatch step=%zu layer=%zu\n",
++                                         si, li);
++                            reported_kv = true;
++                            break;
++                        }
++                        size_t first_bad = actual_layer.k.size();
++                        float kv_max_abs = 0.0f;
++                        for (size_t i = 0; i < actual_layer.k.size(); i++) {
++                            const float dk = std::fabs(ggml_fp16_to_fp32(actual_layer.k[i]) -
++                                                       ggml_fp16_to_fp32(reference_layer.k[i]));
++                            const float dv = std::fabs(ggml_fp16_to_fp32(actual_layer.v[i]) -
++                                                       ggml_fp16_to_fp32(reference_layer.v[i]));
++                            const float delta = std::max(dk, dv);
++                            if (delta > 0.0f && first_bad == actual_layer.k.size())
++                                first_bad = i;
++                            kv_max_abs = std::max(kv_max_abs, delta);
++                        }
++                        if (first_bad != actual_layer.k.size()) {
++                            std::fprintf(stderr,
++                                         "cosyvoice3_tts: Flow stream cache first KV drift step=%zu layer=%zu "
++                                         "index=%zu max_abs=%.7g\n",
++                                         si, li, first_bad, kv_max_abs);
++                            reported_kv = true;
++                        }
++                    }
++                }
++            }
++        } else {
++            float* mel_full = nullptr;
++            {
++                cosyvoice3_bench_stage _b("stream_flow_euler");
++                mel_full = cosyvoice3_tts_solve_flow_euler(
++                    ctx, mu.data(), T_mel_total, spks_proj.data(), cond.data(), x_init.data(), flow_steps,
++                    ctx->flow.hp.cfm_inference_cfg_rate);
++            }
++            if (!mel_full)
++                return false;
++            emitted_mel.insert(emitted_mel.end(), mel_full + (size_t)(T_ref_mel + old_frames) * (size_t)mel,
++                               mel_full + (size_t)(T_ref_mel + T_mel_out) * (size_t)mel);
++            free(mel_full);
++        }
+ 
+         const int accumulated_frames = (int)(emitted_mel.size() / (size_t)mel);
+         std::vector<float> noise = cv3_seeded_uniform_noise((size_t)accumulated_frames * 480 * 9, /*seed*/ 0);
+-        float* audio = cosyvoice3_tts_run_hift_inference(ctx, emitted_mel.data(), accumulated_frames, noise.data());
++        float* audio = nullptr;
++        {
++            cosyvoice3_bench_stage _b("stream_hift_vocoder");
++            audio = cosyvoice3_tts_run_hift_inference(ctx, emitted_mel.data(), accumulated_frames, noise.data());
++        }
+         if (!audio)
+             return false;
+         const int total_samples = accumulated_frames * 480;

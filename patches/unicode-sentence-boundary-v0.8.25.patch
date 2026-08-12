@@ -1,0 +1,44 @@
+diff --git a/examples/cli/crispasr_tts_chunking.cpp b/examples/cli/crispasr_tts_chunking.cpp
+index 16c00bfa..3830b533 100755
+--- a/examples/cli/crispasr_tts_chunking.cpp
++++ b/examples/cli/crispasr_tts_chunking.cpp
+@@ -11,8 +11,8 @@
+ namespace {
+ 
+ // True if `s[i ..]` begins with a sentence terminator. ASCII .!? are
+-// single-byte; the two Unicode terminators we recognise are 3-byte
+-// UTF-8 sequences. Caller guarantees i < s.size().
++// single-byte; the Unicode terminators we recognise are 3-byte UTF-8
++// sequences. Caller guarantees i < s.size().
+ bool is_terminator_at(const std::string& s, std::size_t i, std::size_t& out_len) {
+     char c = s[i];
+     if (c == '.' || c == '!' || c == '?') {
+@@ -28,6 +28,12 @@ bool is_terminator_at(const std::string& s, std::size_t i, std::size_t& out_len)
+             out_len = 3;
+             return true;
+         }
++        // U+FF01 FULLWIDTH EXCLAMATION MARK: EF BC 81
++        // U+FF1F FULLWIDTH QUESTION MARK:     EF BC 9F
++        if (b0 == 0xEF && b1 == 0xBC && (b2 == 0x81 || b2 == 0x9F)) {
++            out_len = 3;
++            return true;
++        }
+         // U+0964 DEVANAGARI DANDA: E0 A5 A4
+         if (b0 == 0xE0 && b1 == 0xA5 && b2 == 0xA4) {
+             out_len = 3;
+@@ -98,10 +104,11 @@ std::vector<std::string> crispasr_tts_split_sentences(const std::string& text, s
+     while (i < text.size()) {
+         std::size_t term_len = 0;
+         if (is_terminator_at(text, i, term_len)) {
+-            // Terminator must be followed by whitespace or end-of-input
+-            // for it to count as a sentence break — otherwise it's a
+-            // decimal point ("1.5") or in-word punctuation.
+-            if (is_space_or_end(text, i + term_len)) {
++            // ASCII punctuation needs whitespace/end protection so a decimal
++            // such as "1.5" and in-word punctuation stay intact. Unicode
++            // sentence terminators are unambiguous and are commonly followed
++            // directly by the next CJK/Indic sentence without a space.
++            if (term_len > 1 || is_space_or_end(text, i + term_len)) {
+                 std::string chunk = trim(text.substr(chunk_start, i + term_len - chunk_start));
+                 if (!chunk.empty())
+                     whitespace_split(chunk, max_chars, result);

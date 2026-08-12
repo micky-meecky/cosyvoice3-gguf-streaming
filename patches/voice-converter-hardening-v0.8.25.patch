@@ -1,0 +1,66 @@
+diff --git a/models/convert-cosyvoice3-voices-to-gguf.py b/models/convert-cosyvoice3-voices-to-gguf.py
+--- a/models/convert-cosyvoice3-voices-to-gguf.py
++++ b/models/convert-cosyvoice3-voices-to-gguf.py
+@@ -18,6 +18,10 @@ Manifest format (JSON):
+      "prompt_text": "You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。"}
+   ]
+ 
++`prompt_text` is a complete CosyVoice3 conditioning prompt, not a bare
++transcript. The converter rejects a missing, duplicated, or misplaced
++`<|endofprompt|>` boundary so malformed voice bundles cannot be produced.
++
+ If --manifest is omitted, a built-in default with the upstream
+ `asset/zero_shot_prompt.wav` voice is used.
+ 
+@@ -152,9 +156,15 @@ def _matcha_mel(y_np: np.ndarray) -> np.ndarray:
+ 
+ def _load_wav(path: str, target_sr: int) -> np.ndarray:
+     """Load mono wav resampled to target_sr. Returns (T,) f32 in [-1, 1]."""
++    import soundfile as sf
++    import torch
+     import torchaudio
+ 
+-    wav, sr = torchaudio.load(path, backend="soundfile")
++    # Recent torchaudio versions may route load() through optional TorchCodec
++    # even when the legacy soundfile backend is requested. Read normalized PCM
++    # through soundfile directly and keep torchaudio only for resampling.
++    samples, sr = sf.read(path, dtype="float32", always_2d=True)
++    wav = torch.from_numpy(samples.T.copy())
+     wav = wav.mean(dim=0, keepdim=True)
+     if sr != target_sr:
+         wav = torchaudio.transforms.Resample(orig_freq=sr, new_freq=target_sr)(wav)
+@@ -278,6 +288,24 @@ def _open_onnx_sessions(upstream_base: str, cache_dir: str):
+ # Manifest + writer
+ # ---------------------------------------------------------------------------
+ 
++PROMPT_PREFIX = "You are a helpful assistant.<|endofprompt|>"
++PROMPT_BOUNDARY = "<|endofprompt|>"
++
++
++def _validated_prompt_text(value):
++    prompt_text = str(value or "").strip()
++    if (
++        not prompt_text.startswith(PROMPT_PREFIX)
++        or prompt_text.count(PROMPT_BOUNDARY) != 1
++        or not prompt_text[len(PROMPT_PREFIX):].strip()
++    ):
++        raise ValueError(
++            "CosyVoice3 prompt_text must contain the fixed system prompt, "
++            "one <|endofprompt|> boundary, and a non-empty reference transcript"
++        )
++    return prompt_text
++
++
+ DEFAULT_MANIFEST = [
+     {
+         "name": "zero_shot",
+@@ -305,6 +333,9 @@ def main():
+             {**v, "wav": v["wav"].format(upstream=args.upstream_base)} for v in DEFAULT_MANIFEST
+         ]
+ 
++    for voice in manifest:
++        voice["prompt_text"] = _validated_prompt_text(voice.get("prompt_text"))
++
+     print(f"Voices to bake: {[v['name'] for v in manifest]}")
+     print("Opening onnx sessions...")
+     campplus, tok = _open_onnx_sessions(args.upstream_base, args.onnx_cache)

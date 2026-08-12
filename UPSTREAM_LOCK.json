@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "runtime": {
+    "repository": "https://github.com/CrispStrobe/CrispASR.git",
+    "releaseTag": "v0.8.25",
+    "commit": "6e5bf7ff1de640617726c93a017fd7df855874c4",
+    "license": "MIT"
+  },
+  "model": {
+    "ggufRepository": "https://huggingface.co/cstr/cosyvoice3-0.5b-2512-GGUF",
+    "ggufRevision": "aa0ea5eb7279bcf54668bcbaa7348019de7d7178",
+    "baseModel": "https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+    "baseModelLicense": "Apache-2.0"
+  },
+  "patchOrder": [
+    "patches/voice-converter-hardening-v0.8.25.patch",
+    "patches/phase0-private-voice-reload-v0.8.25.patch",
+    "patches/unicode-sentence-boundary-v0.8.25.patch",
+    "patches/native-pcm-streaming-v0.8.25.patch",
+    "patches/flow-kv-cache-v0.8.25.patch"
+  ],
+  "patchSha256": {
+    "patches/voice-converter-hardening-v0.8.25.patch": "76785a661714ca82c1332866839c5be5957d6e5abfc30a0150cf949256c79985",
+    "patches/phase0-private-voice-reload-v0.8.25.patch": "3d465a748773235b72ba02894952814d889cdf79cc5573845e8b3c13c7dcbb6e",
+    "patches/unicode-sentence-boundary-v0.8.25.patch": "2fa776db170114daedb273c6d7d16bebf7250a1c538e021c365fbd09328f3efa",
+    "patches/native-pcm-streaming-v0.8.25.patch": "690c11d6609a386279502c2053b5e888caed7058bd4803305e195c164e7d7627",
+    "patches/flow-kv-cache-v0.8.25.patch": "ed62992751a6675b4dbe208451f85de5247722ef312cef3c6ecef41004602426"
+  }
+}
