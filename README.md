@@ -36,6 +36,11 @@ was about `2.1 GB`; the Flow cache budget was `1 GB` and was allocated lazily.
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for controlled-sample results and
 the limitations of these measurements.
 
+## Demo
+
+- [Douyin: 4x faster speech generation without changing model weights](https://v.douyin.com/1i4xnJrCmGs/)
+- [Bilibili: 4x! 4x! 4x!](https://www.bilibili.com/video/BV1LSu66eEso/)
+
 ## Repository contents
 
 - `patches/`: five patches applied in the order recorded by `UPSTREAM_LOCK.json`;
